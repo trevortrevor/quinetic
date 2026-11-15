@@ -1,0 +1,13 @@
+{
+  "domain": "quinetic",
+  "name": "Quinetic RF",
+  "codeowners": ["@homeassistant"],
+  "config_flow": true,
+  "documentation": "https://www.home-assistant.io/integrations/radio_frequency/",
+  "integration_type": "hub",
+  "iot_class": "local_polling",
+  "version": "1.0.0",
+  "dependencies": ["radio_frequency"],
+  "after_dependencies": ["radio_frequency", "light", "event", "button"]
+}
+

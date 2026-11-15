@@ -1,0 +1,85 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Configure Quinetic RF Bridge",
+        "description": "Select the Radio Frequency (RF) transmitter and receiver entities provided by your RF proxy (such as an ESP32 connected to a CC1101 transceiver module via ESPHome). Default frequency is {default_freq}.",
+        "data": {
+          "transmitter": "RF Transmitter Entity",
+          "receiver": "RF Receiver Entity",
+          "frequency": "Radio Frequency (Hz)",
+          "poll_interval": "Relay/Dimmer State Polling Interval (seconds)"
+        }
+      },
+      "device_menu": {
+        "title": "Manage Quinetic Devices",
+        "description": "Choose how you want to add Quinetic devices to Home Assistant.",
+        "menu_options": {
+          "pair": "Pair Device (Listen for 5 Toggles)",
+          "manual_add": "Manually Enter Device ID",
+          "finish": "Finish Setup"
+        }
+      },
+      "pair": {
+        "title": "5-Toggle Pairing Mode",
+        "description": "Pairing mode is active! Toggle your Quinetic device (press the wall switch, or toggle the relay/dimmer button) {toggles_needed} times in rapid succession. When 5 toggles are detected, the device will be automatically paired.",
+        "data": {
+          "device_type": "Device Type",
+          "name": "Device Name",
+          "device_id": "Device ID (Optional override)"
+        }
+      },
+      "manual_add": {
+        "title": "Add Quinetic Device Manually",
+        "description": "Enter the unique hexadecimal Device ID printed on the label or captured from RF logs.",
+        "data": {
+          "device_id": "Hex Device ID (e.g. 12AB or ABCD1234)",
+          "device_type": "Device Type",
+          "name": "Device Name"
+        }
+      }
+    },
+    "error": {
+      "invalid_device_id": "Please enter a valid hexadecimal Device ID.",
+      "no_device_detected": "No device was detected yet. Please ensure you toggle the device 5 times or enter the Device ID manually."
+    },
+    "abort": {
+      "already_configured": "This Quinetic RF proxy is already configured."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Quinetic RF Options",
+        "menu_options": {
+          "settings": "Configure RF & Polling Settings",
+          "start_pairing": "Start 5-Toggle Pairing Mode",
+          "add_device": "Add Device Manually",
+          "remove_device": "Remove a Device"
+        }
+      },
+      "settings": {
+        "title": "Quinetic RF Settings",
+        "data": {
+          "frequency": "Operating Frequency (Hz)",
+          "poll_interval": "Polling Interval (seconds)"
+        }
+      },
+      "add_device": {
+        "title": "Add Quinetic Device",
+        "data": {
+          "device_id": "Hex Device ID",
+          "device_type": "Device Type",
+          "name": "Device Name"
+        }
+      },
+      "remove_device": {
+        "title": "Remove Quinetic Device",
+        "data": {
+          "device_id": "Select Device to Remove"
+        }
+      }
+    }
+  }
+}
+

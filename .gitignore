@@ -1,0 +1,26 @@
+# Agent & skills specific files
+.agent/
+.agents/
+_agent/
+_agents/
+skills-lock.json
+
+# Python bytecode & caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# IDE & OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+

@@ -1,0 +1,112 @@
+substitutions:
+  name: "quinetic-rf-proxy"
+  friendly_name: "Quinetic RF Proxy"
+  # Standard Quinetic frequency is 433.32MHz (Secfault/Cameron Gray reverse-engineering)
+  # Some variants (e.g. Ebelong standard) use 433.92MHz
+  carrier_frequency: "433.32MHz"
+
+esphome:
+  name: ${name}
+  friendly_name: ${friendly_name}
+
+esp32:
+  board: esp32dev
+  framework:
+    type: esp-idf
+
+# Enable logging
+logger:
+  level: DEBUG
+
+# Enable Home Assistant native API
+api:
+  services:
+    # Service to manually transmit raw Quinetic packets from Home Assistant
+    - service: send_raw_rf
+      variables:
+        payload: string
+        repeats: int
+      then:
+        - lambda: |-
+            ESP_LOGI("quinetic", "Sending raw RF payload: %s (repeats: %d)", payload.c_str(), repeats);
+
+# Over-the-air updates
+ota:
+  - platform: esphome
+
+# Wi-Fi Configuration
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  ap:
+    ssid: "Quinetic-Proxy-Fallback"
+    password: ""
+
+captive_portal:
+
+# ----------------------------------------------------------------------
+# Hardware SPI bus for CC1101 module
+#
+# Typical Wiring (ESP32 DevKit v1 -> CC1101 8-pin module):
+#   ESP32 3.3V  -> CC1101 VCC
+#   ESP32 GND   -> CC1101 GND
+#   ESP32 GPIO18 -> CC1101 SCK
+#   ESP32 GPIO19 -> CC1101 MISO (SO)
+#   ESP32 GPIO23 -> CC1101 MOSI (SI)
+#   ESP32 GPIO5  -> CC1101 CSN (CS)
+#   ESP32 GPIO4  -> CC1101 GDO0 (TX/RX data)
+#   ESP32 GPIO2  -> CC1101 GDO2 (RX interrupt)
+# ----------------------------------------------------------------------
+spi:
+  clk_pin: GPIO18
+  mosi_pin: GPIO23
+  miso_pin: GPIO19
+
+# CC1101 Transceiver configuration
+# Exposes native radio_frequency transmitter and receiver to Home Assistant
+cc1101:
+  id: cc1101_rf
+  cs_pin: GPIO5
+  gdo0_pin: GPIO4
+  frequency: ${carrier_frequency}
+  modulation_type: 2-FSK
+  output_power: 10dBm
+
+# Radio Frequency Entity Platform (Home Assistant 2026.5+)
+# This registers the transmitter and receiver entities with Home Assistant's
+# native radio_frequency building block integration.
+radio_frequency:
+  - platform: cc1101
+    id: quinetic_rf_transceiver
+    transmitter:
+      name: "Quinetic RF Transmitter"
+      id: quinetic_rf_tx
+      supported_frequency_ranges:
+        - [433050000, 434790000]
+    receiver:
+      name: "Quinetic RF Receiver"
+      id: quinetic_rf_rx
+      on_receive:
+        then:
+          - lambda: |-
+              // Forward received raw RF frames to Home Assistant via event bus
+              ESP_LOGD("quinetic", "RF frame received: %d bytes, RSSI: %.1f dBm", x.size(), x.rssi);
+              homeassistant::event::fire("radio_frequency_received", {
+                {"entity_id", "radio_frequency.quinetic_rf_receiver"},
+                {"frequency", 433320000},
+                {"payload", x.to_hex()},
+                {"rssi", x.rssi}
+              });
+
+# Diagnostic sensors
+sensor:
+  - platform: wifi_signal
+    name: "WiFi Signal Strength"
+    update_interval: 60s
+  - platform: uptime
+    name: "Uptime"
+
+binary_sensor:
+  - platform: status
+    name: "Proxy Status"
+

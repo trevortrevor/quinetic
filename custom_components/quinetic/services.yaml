@@ -1,0 +1,76 @@
+start_pairing:
+  name: Start 5-Toggle Pairing Mode
+  description: Enter pairing mode to discover and pair a Quinetic device by listening for 5 physical toggles or button presses.
+  fields:
+    pairing_timeout:
+      name: Pairing Timeout
+      description: Number of seconds to keep pairing mode open.
+      required: false
+      default: 60
+      selector:
+        number:
+          min: 10
+          max: 300
+          unit_of_measurement: seconds
+    device_type:
+      name: Preferred Device Type
+      description: Force the device type (relay, dimmer, or switch) when the 5 toggles are detected.
+      required: false
+      selector:
+        select:
+          options:
+            - label: Relay / In-Line Switch
+              value: relay
+            - label: Dimmer
+              value: dimmer
+            - label: Kinetic Wall Switch
+              value: switch
+
+stop_pairing:
+  name: Stop Pairing Mode
+  description: Stop any currently active 5-toggle pairing session.
+
+poll_device:
+  name: Poll Device State
+  description: Send a status query packet to poll a specific relay or dimmer, or all devices.
+  fields:
+    device_id:
+      name: Device ID
+      description: Hexadecimal device ID to poll (leave blank to poll all relays and dimmers).
+      required: false
+      example: "12AB"
+      selector:
+        text:
+
+pair_device:
+  name: Manually Pair Device
+  description: Register a Quinetic device directly by specifying its Device ID and type.
+  fields:
+    device_id:
+      name: Device ID
+      description: Unique hexadecimal address of the Quinetic device.
+      required: true
+      example: "12AB"
+      selector:
+        text:
+    device_type:
+      name: Device Type
+      description: Type of device to add.
+      required: true
+      selector:
+        select:
+          options:
+            - label: Relay / In-Line Switch
+              value: relay
+            - label: Dimmer
+              value: dimmer
+            - label: Kinetic Wall Switch
+              value: switch
+    name:
+      name: Device Name
+      description: Friendly name for the device in Home Assistant.
+      required: false
+      example: "Kitchen Ceiling Lights"
+      selector:
+        text:
+
