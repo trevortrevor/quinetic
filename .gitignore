@@ -4,6 +4,8 @@
 _agent/
 _agents/
 skills-lock.json
+mcp_config.json
+.mcp.json
 
 # Python bytecode & caches
 __pycache__/
@@ -23,4 +25,7 @@ env/
 .idea/
 .DS_Store
 Thumbs.db
+
+# Local personal device inventory (kept out of public repo)
+DEVICES.md
 

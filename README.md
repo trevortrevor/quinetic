@@ -1,8 +1,6 @@
 # Quinetic RF Integration for Home Assistant
 
-Custom integration for Home Assistant that enables control and monitoring of **Quinetic RF devices** (relays, dimmers, and kinetic wall switches).
-
-This integration builds upon Home Assistant's native [Radio Frequency building block](https://www.home-assistant.io/integrations/radio_frequency/) to decouple radio transceiver hardware from smart home devices, allowing you to use RF proxies such as an **ESP32 microcontroller paired with a Texas Instruments CC1101 sub-1 GHz transceiver module running ESPHome**.
+Custom integration for Home Assistant that enables control and monitoring of **Quinetic RF devices** (relays, dimmers, and kinetic wall switches) using an **ESP32 paired with a Texas Instruments CC1101 sub-1 GHz transceiver module running ESPHome in hardware packet mode**.
 
 ---
 
@@ -39,23 +37,20 @@ This integration builds upon Home Assistant's native [Radio Frequency building b
 │        Quinetic RF Devices           │
 │  (Relays, Dimmers, Kinetic Switches) │
 └──────────────────┬───────────────────┘
-                   │ 433.32 MHz (2-FSK)
+                   │ 433.30 MHz (2-FSK, 100 kbps, Sync 0xA423)
                    ▼
-┌──────────────────────────────────────┐
-│      ESP32 + CC1101 RF Proxy         │
-│          (Running ESPHome)           │
-└──────────────────┬───────────────────┘
+┌────────────────────────────────────────────────────────┐
+│      ESP32 + CC1101 Packet-Mode Proxy (ESPHome)        │
+│  - Hardware 2-FSK Modulation / Demodulation            │
+│  - CRC-16 AUG-CCITT Validation & Burst Debounce        │
+│  - Publishes `Quinetic Last Packet` text_sensor        │
+│  - Exposes `send_switch` & `send_packet` API Actions   │
+└──────────────────┬─────────────────────────────────────┘
                    │ Home Assistant Native API
                    ▼
 ┌────────────────────────────────────────────────────────┐
-│     Home Assistant radio_frequency Platform            │
-│  (RadioFrequencyTransmitter / Receiver Entities)       │
-└──────────────────┬─────────────────────────────────────┘
-                   │
-                   ▼
-┌────────────────────────────────────────────────────────┐
 │         Quinetic RF Custom Integration                 │
-│  - State Coordinator & Polling Engine                  │
+│  - State Listener & Polling Coordinator                │
 │  - 5-Toggle Pairing State Machine                      │
 │  - CRC16 AUG-CCITT Encoder & Decoder                   │
 ├────────────────────┬─────────────────┬─────────────────┤
@@ -79,19 +74,27 @@ To interact with Quinetic devices, an ESP32 connected to a **CC1101 433 MHz modu
 | **GPIO18** | SCK / CLK | SPI Clock |
 | **GPIO19** | MISO / SO | SPI Master In / Slave Out |
 | **GPIO23** | MOSI / SI | SPI Master Out / Slave In |
-| **GPIO5** | CSN / CS | SPI Chip Select |
-| **GPIO4** | GDO0 | RF Data Input/Output |
-| **GPIO2** | GDO2 | Interrupt / Carrier Detect |
+| **GPIO17** | CSN / CS | SPI Chip Select |
+| **GPIO16** | GDO0 | Packet-mode sync / FIFO interrupt |
 
 ### ESPHome Configuration
 
 A complete, ready-to-use ESPHome configuration is included in [`esphome/quinetic_cc1101_proxy.yaml`](./esphome/quinetic_cc1101_proxy.yaml). 
 
-The proxy configures the CC1101 to operate at **433.32 MHz** (standard center frequency for Quinetic kinetic switches) with 2-FSK modulation, and registers the transmitter and receiver entities with Home Assistant.
+The proxy configures the `cc1101` transceiver in hardware **packet mode** (`packet_mode: true`, `packet_length: 12`, `sync1: 0x10`, `sync0: 0xD2`) at **433.30 MHz** with 2-FSK modulation (`100000` baud, `50 kHz` deviation, `325 kHz` filter bandwidth). It validates CRC-16 AUG-CCITT on-device, debounces burst repeats, paces decoded packets through a bounded 32-entry FIFO queue (minimum 150 ms spacing) so rapid switch + relay bursts are all recorded in Home Assistant history, publishes them via the `Quinetic Last Packet` text sensor, and provides `send_switch` / `send_packet` API actions for transmitting commands.
 
 ---
 
 ## Integration Installation
+
+### Option A: HACS / Home Assistant Marketplace (Recommended)
+
+1. Open **HACS** (or **Marketplace**) in Home Assistant.
+2. Open the menu (**⋮**) → **Custom repositories**.
+3. Add `https://github.com/trevortrevor/quinetic` with category **Integration**.
+4. Search for **Quinetic RF**, click **Download**, and restart Home Assistant.
+
+### Option B: Manual Installation
 
 1. Copy the `custom_components/quinetic` directory into your Home Assistant `<config_dir>/custom_components/` folder:
    ```text
@@ -121,11 +124,9 @@ The proxy configures the CC1101 to operate at **433.32 MHz** (standard center fr
 
 ## Configuration & Setup
 
-### Step 1: Link RF Proxy Entities
+### Step 1: Link ESPHome Proxy
 During the initial configuration flow, select:
-* **RF Transmitter Entity**: Select your transmitter entity (e.g., `radio_frequency.quinetic_rf_transmitter`).
-* **RF Receiver Entity**: Select your receiver entity (e.g., `radio_frequency.quinetic_rf_receiver`).
-* **Frequency**: Default `433320000` Hz (433.32 MHz).
+* **ESPHome Quinetic Packet Sensor**: Select the `Quinetic Last Packet` sensor exposed by your ESPHome proxy (e.g., `sensor.quinetic_proxy_quinetic_last_packet`). The integration automatically resolves the proxy's `send_packet` / `send_switch` actions from this sensor.
 * **Polling Interval**: Default `60` seconds.
 
 ### Step 2: Pairing Devices (The 5-Toggle Workflow)

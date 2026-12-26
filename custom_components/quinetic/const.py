@@ -24,9 +24,8 @@ PLATFORMS: Final = [
 ]
 
 # Configuration keys
-CONF_TRANSMITTER: Final = "transmitter"
-CONF_RECEIVER: Final = "receiver"
-CONF_FREQUENCY: Final = "frequency"
+CONF_PROXY_SENSOR: Final = "proxy_sensor"
+CONF_PROXY_TX_SERVICE: Final = "proxy_tx_service"
 CONF_POLL_INTERVAL: Final = "poll_interval"
 CONF_PAIRING_TIMEOUT: Final = "pairing_timeout"
 CONF_DEVICES: Final = "devices"
@@ -36,6 +35,7 @@ CONF_DEVICE_ID: Final = "device_id"
 CONF_DEVICE_TYPE: Final = "device_type"
 CONF_DEVICE_NAME: Final = "name"
 CONF_CHANNELS: Final = "channels"
+CONF_SUB_TYPE: Final = "sub_type"
 
 # Device types
 DEVICE_TYPE_RELAY: Final = "relay"
@@ -54,11 +54,12 @@ DEVICE_TYPE_NAMES: Final = {
     DEVICE_TYPE_SWITCH: "Quinetic Kinetic Switch",
 }
 
-# RF & Protocol defaults
-DEFAULT_FREQUENCY: Final = 433_320_000  # 433.32 MHz (standard Quinetic CC1101 center frequency)
+# Protocol & Pairing defaults
 DEFAULT_POLL_INTERVAL: Final = 60       # Poll relays and dimmers every 60 seconds
 DEFAULT_PAIRING_TIMEOUT: Final = 60     # Pairing window duration in seconds
 PAIRING_TOGGLE_THRESHOLD: Final = 5     # Listen for 5 toggles to pair new devices
+PAIRING_COMPANION_GRACE_SECONDS: Final = 1.5  # Wait after 5th press to capture companion relay/dimmer
+PAIRING_COMPANION_MIN_TOGGLES: Final = 3      # Min correlated toggles to co-discover companion
 
 # Protocol framing
 SYNC_WORD: Final = bytes([0xA4, 0x23])

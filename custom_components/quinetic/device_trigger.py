@@ -16,7 +16,7 @@ from homeassistant.const import (
     CONF_TYPE,
 )
 from homeassistant.core import CALLBACK_TYPE, HomeAssistant
-from homeassistant.helpers.device_registry import DeviceRegistry
+from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.typing import ConfigType
 
 from .const import (
@@ -46,7 +46,7 @@ async def async_get_triggers(
     hass: HomeAssistant, device_id: str
 ) -> list[dict[str, Any]]:
     """Return a list of triggers for Quinetic switch devices."""
-    device_registry: DeviceRegistry = hass.data["device_registry"]
+    device_registry = dr.async_get(hass)
     device = device_registry.async_get(device_id)
 
     if not device:
@@ -54,7 +54,7 @@ async def async_get_triggers(
 
     # Check if this device is a Quinetic switch
     is_switch = any(
-        ident[0] == DOMAIN and "switch" in device.model.lower()
+        ident[0] == DOMAIN and bool(device.model) and "switch" in device.model.lower()
         for ident in device.identifiers
     )
 
@@ -84,14 +84,22 @@ async def async_attach_trigger(
     button = int(parts[1])
     action_type = parts[2]
 
+    event_data: dict[str, Any] = {
+        "button": button,
+        "action": action_type,
+    }
+    device = dr.async_get(hass).async_get(config[CONF_DEVICE_ID])
+    if device:
+        for domain, identifier in device.identifiers:
+            if domain == DOMAIN and not identifier.endswith("_hub"):
+                event_data["device_id"] = identifier
+                break
+
     event_config = event_trigger.TRIGGER_SCHEMA(
         {
             event_trigger.CONF_PLATFORM: "event",
             event_trigger.CONF_EVENT_TYPE: f"{DOMAIN}_switch_event",
-            event_trigger.CONF_EVENT_DATA: {
-                "button": button,
-                "action": action_type,
-            },
+            event_trigger.CONF_EVENT_DATA: event_data,
         }
     )
 

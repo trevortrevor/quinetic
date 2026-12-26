@@ -1,15 +1,15 @@
 """Low-level Quinetic RF protocol encoder and decoder.
 
 Implements CC1101 packet framing, CRC16 AUG-CCITT checksum calculation,
-command generation for relays/dimmers, poll requests, and switch
-press/release decoding.
+ESPHome packet-mode JSON decoding, command generation for relays/dimmers/switches,
+poll requests, and switch press/release decoding.
 """
 
 from __future__ import annotations
 
-import logging
 from dataclasses import dataclass
-from typing import Any
+import json
+import logging
 
 from .const import (
     ACTION_PRESS,
@@ -21,29 +21,13 @@ from .const import (
     CMD_STATE_REPLY,
     CRC16_AUG_CCITT_INIT,
     CRC16_AUG_CCITT_POLY,
-    DEFAULT_FREQUENCY,
     POLL_MAGIC,
     SUB_DIMMER,
-    SUB_RELAY_PLUG,
     SUB_RELAY_SWITCH,
     SYNC_WORD,
 )
 
 _LOGGER = logging.getLogger(__name__)
-
-# Try to import RadioFrequencyCommand from HA or rf_protocols if present
-try:
-    from homeassistant.components.radio_frequency import RadioFrequencyCommand
-    from homeassistant.components.radio_frequency.const import ModulationType
-    HAVE_HA_RF = True
-except (ImportError, AttributeError):
-    try:
-        from rf_protocols import RadioFrequencyCommand, ModulationType
-        HAVE_HA_RF = True
-    except (ImportError, AttributeError):
-        HAVE_HA_RF = False
-        RadioFrequencyCommand = object  # type: ignore[misc, assignment]
-        ModulationType = None  # type: ignore[misc, assignment]
 
 
 def crc16_aug_ccitt(data: bytes, init: int = CRC16_AUG_CCITT_INIT) -> int:
@@ -56,7 +40,7 @@ def crc16_aug_ccitt(data: bytes, init: int = CRC16_AUG_CCITT_INIT) -> int:
     """
     crc = init
     for byte in data:
-        crc ^= (byte << 8)
+        crc ^= byte << 8
         for _ in range(8):
             if crc & 0x8000:
                 crc = ((crc << 1) ^ CRC16_AUG_CCITT_POLY) & 0xFFFF
@@ -71,7 +55,6 @@ def format_device_id(device_id: str | int | bytes) -> str:
         return device_id.hex().upper()
     if isinstance(device_id, int):
         return f"{device_id:04X}"
-    # Clean up string
     clean = device_id.strip().replace(":", "").replace("-", "").replace("0x", "").upper()
     if len(clean) % 2 != 0:
         clean = "0" + clean
@@ -89,18 +72,23 @@ class QuineticPacket:
     """Decoded Quinetic RF packet."""
 
     device_id: str
-    packet_type: str  # "switch", "relay_state", "dimmer_state", "poll_reply", "external_event"
+    packet_type: str  # "switch", "relay_state", "dimmer_state", "poll_reply", "poll_request", "external_event", "unknown_10b"
     raw_bytes: bytes
     state: bool | None = None
     brightness: int | None = None  # 1..255 (scaled for Home Assistant)
     brightness_pct: int | None = None  # 1..100
     button: int = 1
     action: str | None = None  # "press", "release", "toggle"
+    action_code: int | None = None
+    cmd: int | None = None
+    sub_type: int | None = None
     rssi: float | None = None
 
     @property
     def is_toggle(self) -> bool:
         """Return True if this packet represents a user toggle action."""
+        if self.packet_type in ("poll_request", "unknown_10b") or self.action == ACTION_RELEASE:
+            return False
         if self.action in (ACTION_PRESS, ACTION_TOGGLE):
             return True
         if self.state is not None:
@@ -108,35 +96,17 @@ class QuineticPacket:
         return False
 
 
-class QuineticRFCommand(RadioFrequencyCommand):  # type: ignore[misc]
-    """Home Assistant Radio Frequency Building Block command for Quinetic devices."""
+def build_switch_command(device_id: str, action_byte: int = 0x04) -> bytes:
+    """Build a 5-byte packet-mode switch frame without the hardware sync word.
 
-    def __init__(
-        self,
-        payload: bytes,
-        frequency: int = DEFAULT_FREQUENCY,
-        repeat_count: int = 4,
-        modulation: str = "2-FSK",
-    ) -> None:
-        """Initialize Quinetic RF Command."""
-        self.frequency = frequency
-        self.payload = payload
-        self.repeat_count = repeat_count
-        self.modulation = modulation
-        self._raw_timings: list[int] | None = None
-
-    def get_raw_payload(self) -> bytes:
-        """Return the raw byte payload."""
-        return self.payload
-
-    def to_dict(self) -> dict[str, Any]:
-        """Convert command to dictionary representation for service calls."""
-        return {
-            "frequency": self.frequency,
-            "modulation": self.modulation,
-            "repeat": self.repeat_count,
-            "payload": self.payload.hex(),
-        }
+    Format (matches CC1101 packet_length: 5 after 0xA4 0x23 sync word):
+    [DEVICE_ID: 2 bytes] [ACTION: 1 byte] [CRC16: 2 bytes]
+    """
+    dev_bytes = parse_device_id(device_id)
+    payload = dev_bytes + bytes([action_byte & 0xFF])
+    crc = crc16_aug_ccitt(payload)
+    crc_bytes = bytes([(crc >> 8) & 0xFF, crc & 0xFF])
+    return payload + crc_bytes
 
 
 def build_relay_command(
@@ -179,7 +149,6 @@ def build_dimmer_command(
         pct = max(1, min(100, round((brightness / 255.0) * 100)))
         cmd_bytes = bytes([CMD_CONTROL, 0x01, SUB_DIMMER, pct])
     else:
-        # Turn ON with existing brightness
         cmd_bytes = bytes([CMD_CONTROL, 0x01, SUB_RELAY_SWITCH, 0x01])
 
     payload = dev_bytes + cmd_bytes
@@ -220,7 +189,7 @@ def decode_packet(data: bytes | str, rssi: float | None = None) -> QuineticPacke
     if sync_idx != -1:
         packet_data = data[sync_idx + len(SYNC_WORD):]
     else:
-        # Sync word might have already been consumed by the hardware receiver
+        # Sync word already consumed by CC1101 packet mode hardware
         packet_data = data
 
     if len(packet_data) < 4:
@@ -233,7 +202,6 @@ def decode_packet(data: bytes | str, rssi: float | None = None) -> QuineticPacke
     # Validate CRC (support both AUG-CCITT init 0x1D0F and fallback 0xFFFF / 0x0000)
     calculated_crc = crc16_aug_ccitt(payload, CRC16_AUG_CCITT_INIT)
     if calculated_crc != received_crc:
-        # Try alternate initial values in case proxy uses different variant
         if (
             crc16_aug_ccitt(payload, 0xFFFF) != received_crc
             and crc16_aug_ccitt(payload, 0x0000) != received_crc
@@ -244,80 +212,84 @@ def decode_packet(data: bytes | str, rssi: float | None = None) -> QuineticPacke
                 received_crc,
                 payload.hex(),
             )
-            # We still attempt graceful parsing if payload matches known Quinetic signatures
 
-    # Identify packet structure based on length and command byte
-    # Typical payload layouts:
-    # 1. Kinetic Switch: [DEVICE_ID: 2 bytes] [ACTION: 1 byte] (total payload 3 bytes)
-    #    or [DEVICE_ID: 4 bytes] [ACTION: 1 byte] (total payload 5 bytes)
-    # 2. Relay State Reply: [DEVICE_ID: 2 or 4 bytes] [0x0C] [0x01] [SUB] [STATE]
-    # 3. Poll Reply: [DEVICE_ID: 2 or 4 bytes] [0x0D] [0x01] [SUB] [STATE_OR_BRIGHTNESS]
-    # 4. External Switch Event: [DEVICE_ID: 2 or 4 bytes] [0xA5] [0x01] [SUB] [STATE]
+    # Check for command markers (0x0B, 0x0C, 0x0D, 0xA5) at fixed offset [-4] on 6- or 8-byte payloads
+    if len(payload) in (6, 8) and payload[-4] in (
+        CMD_STATE_REPLY,
+        CMD_POLL,
+        CMD_EXTERNAL_EVENT,
+        CMD_CONTROL,
+    ):
+        cmd_pos = len(payload) - 4
+        cmd_candidate = payload[cmd_pos]
+        dev_id_bytes = payload[:cmd_pos]
+        dev_id = format_device_id(dev_id_bytes)
+        channel = payload[cmd_pos + 1]
+        sub_type = payload[cmd_pos + 2]
+        state_val = payload[cmd_pos + 3]
 
-    # Check for command markers (0x0B, 0x0C, 0x0D, 0xA5)
-    for cmd_candidate in (CMD_STATE_REPLY, CMD_POLL, CMD_EXTERNAL_EVENT, CMD_CONTROL):
-        if cmd_candidate in payload:
-            cmd_pos = payload.index(cmd_candidate)
-            if cmd_pos >= 2 and len(payload) >= cmd_pos + 4:
-                dev_id_bytes = payload[:cmd_pos]
-                dev_id = format_device_id(dev_id_bytes)
-                channel = payload[cmd_pos + 1]
-                sub_type = payload[cmd_pos + 2]
-                state_val = payload[cmd_pos + 3]
+        if (
+            cmd_candidate == CMD_POLL
+            and channel == 0x00
+            and sub_type == 0x55
+            and state_val == 0xAA
+        ):
+            return QuineticPacket(
+                device_id=dev_id,
+                packet_type="poll_request",
+                raw_bytes=data,
+                state=None,
+                button=0,
+                action=None,
+                cmd=cmd_candidate,
+                sub_type=sub_type,
+                rssi=rssi,
+            )
 
-                is_dimmer = (sub_type == SUB_DIMMER) or (state_val > 1 and state_val <= 100)
-                state = state_val > 0
-                brightness_pct = state_val if is_dimmer and state else (100 if state else 0)
-                brightness_255 = round((brightness_pct / 100.0) * 255) if state else 0
+        is_dimmer = (sub_type == SUB_DIMMER) or (1 < state_val <= 100)
+        state = state_val > 0
+        brightness_pct = state_val if is_dimmer and state else (100 if state else 0)
+        brightness_255 = round((brightness_pct / 100.0) * 255) if state else 0
 
-                pkt_type = "relay_state"
-                if cmd_candidate == CMD_POLL:
-                    pkt_type = "poll_reply"
-                elif cmd_candidate == CMD_EXTERNAL_EVENT:
-                    pkt_type = "external_event"
-                elif is_dimmer:
-                    pkt_type = "dimmer_state"
+        if is_dimmer:
+            pkt_type = "dimmer_state"
+        elif cmd_candidate == CMD_POLL:
+            pkt_type = "poll_reply"
+        elif cmd_candidate == CMD_EXTERNAL_EVENT:
+            pkt_type = "external_event"
+        else:
+            pkt_type = "relay_state"
 
-                return QuineticPacket(
-                    device_id=dev_id,
-                    packet_type=pkt_type,
-                    raw_bytes=data,
-                    state=state,
-                    brightness=brightness_255 if is_dimmer else None,
-                    brightness_pct=brightness_pct if is_dimmer else None,
-                    button=channel,
-                    action=ACTION_TOGGLE,
-                    rssi=rssi,
-                )
+        return QuineticPacket(
+            device_id=dev_id,
+            packet_type=pkt_type,
+            raw_bytes=data,
+            state=state,
+            brightness=brightness_255 if is_dimmer else None,
+            brightness_pct=brightness_pct if is_dimmer else None,
+            button=channel,
+            action=ACTION_TOGGLE,
+            cmd=cmd_candidate,
+            sub_type=sub_type,
+            rssi=rssi,
+        )
 
-    # If no command marker found, this is a kinetic wall switch or sensor packet!
-    # Switch packet payload: [DEVICE_ID: 2 or 4 bytes] [ACTION_BYTE: 1 byte]
+    # Kinetic wall switch packet: [DEVICE_ID: 2 or 4 bytes] [ACTION_BYTE: 1 byte]
     if len(payload) >= 3:
         action_byte = payload[-1]
         dev_id_bytes = payload[:-1]
         dev_id = format_device_id(dev_id_bytes)
 
-        # Decode button and action
-        # Common Quinetic action bytes:
-        # 0x01 = Button 1 Press, 0x00 / 0x10 = Button 1 Release
-        # 0x02 = Button 2 Press, 0x20 = Button 2 Release
-        # 0x03 = Button 3 Press, 0x30 = Button 3 Release
-        # 0x11 = Button 1 Press, 0x12 = Button 2 Press
-        button = 1
-        action = ACTION_PRESS
-
-        # Determine button index
         if action_byte in (0x02, 0x12, 0x20):
             button = 2
         elif action_byte in (0x03, 0x13, 0x30):
             button = 3
-        elif action_byte in (0x04, 0x14, 0x40):
+        elif action_byte in (0x08, 0x14, 0x40):
             button = 4
         else:
             button = 1
 
-        # Determine press vs release
-        if action_byte in (0x00, 0x10, 0x20, 0x30, 0x40) or (action_byte & 0x0F == 0):
+        if action_byte in (0x00, 0x10, 0x20, 0x30, 0x40, 0xC0) or (action_byte & 0x0F == 0):
             action = ACTION_RELEASE
         else:
             action = ACTION_PRESS
@@ -328,8 +300,106 @@ def decode_packet(data: bytes | str, rssi: float | None = None) -> QuineticPacke
             raw_bytes=data,
             button=button,
             action=action,
+            action_code=action_byte,
             rssi=rssi,
         )
 
     return None
 
+
+def _parse_hex_byte(raw_val: object) -> int | None:
+    """Parse an optional hex string or integer byte value."""
+    if isinstance(raw_val, str):
+        try:
+            return int(raw_val.replace("0x", "").strip(), 16)
+        except ValueError:
+            return None
+    if isinstance(raw_val, int) and not isinstance(raw_val, bool):
+        return raw_val
+    return None
+
+
+def decode_proxy_json(payload_str: str) -> tuple[int | None, QuineticPacket | None]:
+    """Parse JSON emitted by the ESPHome CC1101 packet-mode proxy text sensor.
+
+    Expected format:
+    {"seq":1,"id":"CF52","type":"switch","action":"press","button":1,"code":"04","raw":"CF52041234","rssi":-55.0,"lqi":42}
+    """
+    if not payload_str or payload_str in ("unknown", "unavailable"):
+        return None, None
+
+    try:
+        data = json.loads(payload_str)
+    except (ValueError, TypeError):
+        return None, None
+
+    if not isinstance(data, dict):
+        return None, None
+
+    seq_raw = data.get("seq")
+    seq = int(seq_raw) if isinstance(seq_raw, (int, float)) else None
+
+    raw_hex = data.get("raw") or data.get("payload")
+    raw_bytes = b""
+    if isinstance(raw_hex, str) and raw_hex:
+        try:
+            raw_bytes = bytes.fromhex(raw_hex.strip().replace(" ", "").replace(":", ""))
+        except ValueError:
+            raw_bytes = b""
+
+    rssi_raw = data.get("rssi")
+    rssi = float(rssi_raw) if isinstance(rssi_raw, (int, float)) else None
+    cmd = _parse_hex_byte(data.get("cmd"))
+    sub_type = _parse_hex_byte(data.get("sub"))
+
+    dev_id_raw = data.get("id")
+    pkt_type = data.get("type")
+    if isinstance(dev_id_raw, str) and dev_id_raw:
+        dev_id = format_device_id(dev_id_raw)
+        if pkt_type == "poll_request":
+            return seq, QuineticPacket(
+                device_id=dev_id,
+                packet_type="poll_request",
+                raw_bytes=raw_bytes,
+                state=None,
+                button=0,
+                action=None,
+                cmd=cmd,
+                sub_type=sub_type,
+                rssi=rssi,
+            )
+
+        action_raw = data.get("action")
+        if isinstance(action_raw, str):
+            action_code = _parse_hex_byte(data.get("code"))
+            button_raw = data.get("button", 1)
+            button = int(button_raw) if isinstance(button_raw, (int, float)) else 1
+
+            state_raw = data.get("state")
+            state = bool(state_raw) if isinstance(state_raw, bool) else None
+            brightness_raw = data.get("brightness")
+            brightness = int(brightness_raw) if isinstance(brightness_raw, (int, float)) else None
+            brightness_pct_raw = data.get("brightness_pct")
+            brightness_pct = (
+                int(brightness_pct_raw) if isinstance(brightness_pct_raw, (int, float)) else None
+            )
+
+            return seq, QuineticPacket(
+                device_id=dev_id,
+                packet_type=str(pkt_type or "switch"),
+                raw_bytes=raw_bytes,
+                state=state,
+                brightness=brightness,
+                brightness_pct=brightness_pct,
+                button=button,
+                action=action_raw,
+                action_code=action_code,
+                cmd=cmd,
+                sub_type=sub_type,
+                rssi=rssi,
+            )
+
+    if raw_bytes:
+        return seq, decode_packet(raw_bytes, rssi=rssi)
+
+    return seq, None

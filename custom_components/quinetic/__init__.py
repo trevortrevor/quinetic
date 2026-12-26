@@ -1,8 +1,7 @@
 """The Quinetic RF integration for Home Assistant.
 
 Enables control and monitoring of Quinetic RF relays, dimmers, and kinetic switches
-using Home Assistant's Radio Frequency building block integration and RF proxies
-such as an ESP32 with CC1101 module running ESPHome.
+using an ESP32 + CC1101 packet-mode RF proxy running ESPHome.
 """
 
 from __future__ import annotations
@@ -50,14 +49,14 @@ async def async_setup(hass: HomeAssistant, config: dict[str, Any]) -> bool:
         """Handle start pairing service call."""
         timeout = call.data.get(CONF_PAIRING_TIMEOUT)
         device_type = call.data.get(CONF_DEVICE_TYPE)
-        for entry_id, entry_data in hass.data.get(DOMAIN, {}).items():
+        for entry_id, entry_data in list(hass.data.get(DOMAIN, {}).items()):
             coord: QuineticCoordinator = entry_data.get("coordinator")
             if coord:
                 coord.start_pairing_mode(timeout=timeout, preferred_type=device_type)
 
     async def handle_stop_pairing(call: ServiceCall) -> None:
         """Handle stop pairing service call."""
-        for entry_id, entry_data in hass.data.get(DOMAIN, {}).items():
+        for entry_id, entry_data in list(hass.data.get(DOMAIN, {}).items()):
             coord: QuineticCoordinator = entry_data.get("coordinator")
             if coord:
                 coord.stop_pairing_mode()
@@ -65,7 +64,7 @@ async def async_setup(hass: HomeAssistant, config: dict[str, Any]) -> bool:
     async def handle_poll_device(call: ServiceCall) -> None:
         """Handle poll device service call."""
         device_id = call.data.get(CONF_DEVICE_ID)
-        for entry_id, entry_data in hass.data.get(DOMAIN, {}).items():
+        for entry_id, entry_data in list(hass.data.get(DOMAIN, {}).items()):
             coord: QuineticCoordinator = entry_data.get("coordinator")
             if coord:
                 if device_id:
@@ -79,7 +78,7 @@ async def async_setup(hass: HomeAssistant, config: dict[str, Any]) -> bool:
         device_type = call.data[CONF_DEVICE_TYPE]
         name = call.data.get("name", f"Quinetic {device_type.capitalize()} {device_id[-4:]}")
 
-        for entry_id, entry_data in hass.data.get(DOMAIN, {}).items():
+        for entry_id, entry_data in list(hass.data.get(DOMAIN, {}).items()):
             coord: QuineticCoordinator = entry_data.get("coordinator")
             if coord:
                 await coord.async_add_device({

@@ -1,13 +1,13 @@
 {
   "domain": "quinetic",
   "name": "Quinetic RF",
-  "codeowners": ["@homeassistant"],
+  "after_dependencies": ["esphome", "light", "event", "button"],
+  "codeowners": ["@trevortrevor"],
   "config_flow": true,
-  "documentation": "https://www.home-assistant.io/integrations/radio_frequency/",
+  "documentation": "https://github.com/trevortrevor/quinetic",
   "integration_type": "hub",
-  "iot_class": "local_polling",
-  "version": "1.0.0",
-  "dependencies": ["radio_frequency"],
-  "after_dependencies": ["radio_frequency", "light", "event", "button"]
+  "iot_class": "local_push",
+  "issue_tracker": "https://github.com/trevortrevor/quinetic/issues",
+  "requirements": [],
+  "version": "1.1.2"
 }
-

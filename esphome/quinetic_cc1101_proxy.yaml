@@ -1,9 +1,13 @@
 substitutions:
   name: "quinetic-rf-proxy"
   friendly_name: "Quinetic RF Proxy"
-  # Standard Quinetic frequency is 433.32MHz (Secfault/Cameron Gray reverse-engineering)
-  # Some variants (e.g. Ebelong standard) use 433.92MHz
-  carrier_frequency: "433.32MHz"
+  # Standard Quinetic center frequency is 433.30MHz / 433.32MHz
+  carrier_frequency: "433.30MHz"
+  spi_clk_pin: "GPIO18"
+  spi_miso_pin: "GPIO19"
+  spi_mosi_pin: "GPIO23"
+  cc1101_cs_pin: "GPIO17"
+  cc1101_gdo0_pin: "GPIO16"
 
 esphome:
   name: ${name}
@@ -18,17 +22,51 @@ esp32:
 logger:
   level: DEBUG
 
-# Enable Home Assistant native API
+# Global state for packet sequence & burst deduplication
+globals:
+  - id: rx_seq
+    type: uint32_t
+    restore_value: false
+    initial_value: '0'
+  - id: last_rx_raw
+    type: std::string
+    restore_value: false
+    initial_value: '""'
+  - id: last_rx_time
+    type: uint32_t
+    restore_value: false
+    initial_value: '0'
+  - id: rx_queue
+    type: std::vector<std::string>
+    restore_value: false
+  - id: last_pub_time
+    type: uint32_t
+    restore_value: false
+    initial_value: '0'
+
+# Enable Home Assistant native API with Quinetic TX actions
 api:
-  services:
-    # Service to manually transmit raw Quinetic packets from Home Assistant
-    - service: send_raw_rf
+  actions:
+    - action: send_switch
+      variables:
+        switch_id: string
+        action: int
+        repeats: int
+      then:
+        - script.execute:
+            id: tx_quinetic_switch
+            switch_id: !lambda "return switch_id;"
+            action: !lambda "return action;"
+            repeats: !lambda "return repeats;"
+    - action: send_packet
       variables:
         payload: string
         repeats: int
       then:
-        - lambda: |-
-            ESP_LOGI("quinetic", "Sending raw RF payload: %s (repeats: %d)", payload.c_str(), repeats);
+        - script.execute:
+            id: tx_quinetic_packet
+            payload: !lambda "return payload;"
+            repeats: !lambda "return repeats;"
 
 # Over-the-air updates
 ota:
@@ -45,58 +83,506 @@ wifi:
 captive_portal:
 
 # ----------------------------------------------------------------------
-# Hardware SPI bus for CC1101 module
+# Hardware SPI bus and packet-mode wiring for CC1101 module
 #
-# Typical Wiring (ESP32 DevKit v1 -> CC1101 8-pin module):
-#   ESP32 3.3V  -> CC1101 VCC
-#   ESP32 GND   -> CC1101 GND
+# Wiring (ESP32 DevKit v1 -> CC1101 8-pin module):
+#   ESP32 3.3V   -> CC1101 VCC
+#   ESP32 GND    -> CC1101 GND
 #   ESP32 GPIO18 -> CC1101 SCK
 #   ESP32 GPIO19 -> CC1101 MISO (SO)
 #   ESP32 GPIO23 -> CC1101 MOSI (SI)
-#   ESP32 GPIO5  -> CC1101 CSN (CS)
-#   ESP32 GPIO4  -> CC1101 GDO0 (TX/RX data)
-#   ESP32 GPIO2  -> CC1101 GDO2 (RX interrupt)
+#   ESP32 GPIO17 -> CC1101 CSN (CS)
+#   ESP32 GPIO16 -> CC1101 GDO0 (Packet mode sync/FIFO interrupt)
 # ----------------------------------------------------------------------
 spi:
-  clk_pin: GPIO18
-  mosi_pin: GPIO23
-  miso_pin: GPIO19
+  clk_pin: ${spi_clk_pin}
+  mosi_pin: ${spi_mosi_pin}
+  miso_pin: ${spi_miso_pin}
 
-# CC1101 Transceiver configuration
-# Exposes native radio_frequency transmitter and receiver to Home Assistant
+# CC1101 Transceiver configuration (2-FSK hardware packet mode)
 cc1101:
   id: cc1101_rf
-  cs_pin: GPIO5
-  gdo0_pin: GPIO4
+  cs_pin: ${cc1101_cs_pin}
+  gdo0_pin: ${cc1101_gdo0_pin}
   frequency: ${carrier_frequency}
   modulation_type: 2-FSK
-  output_power: 10dBm
+  symbol_rate: 100000
+  fsk_deviation: 50kHz
+  filter_bandwidth: 325kHz
+  packet_mode: true
+  packet_length: 12
+  sync_mode: 16/16
+  sync1: 0x10
+  sync0: 0xD2
+  crc_enable: false
+  num_preamble: 2
+  output_power: 10
+  on_packet:
+    then:
+      - lambda: |-
+          if (x.size() < 12) {
+            return;
+          }
+          if (x[0] != 0x11 || (x[1] & 0x80) != 0x80) {
+            ESP_LOGD("quinetic", "Sync suffix mismatch: w0=0x%02X w1=0x%02X (rssi=%.1f lqi=%u)",
+                     x[0], x[1], rssi, static_cast<unsigned>(lqi));
+            return;
+          }
 
-# Radio Frequency Entity Platform (Home Assistant 2026.5+)
-# This registers the transmitter and receiver entities with Home Assistant's
-# native radio_frequency building block integration.
-radio_frequency:
-  - platform: cc1101
-    id: quinetic_rf_transceiver
-    transmitter:
-      name: "Quinetic RF Transmitter"
-      id: quinetic_rf_tx
-      supported_frequency_ranges:
-        - [433050000, 434790000]
-    receiver:
-      name: "Quinetic RF Receiver"
-      id: quinetic_rf_rx
-      on_receive:
-        then:
-          - lambda: |-
-              // Forward received raw RF frames to Home Assistant via event bus
-              ESP_LOGD("quinetic", "RF frame received: %d bytes, RSSI: %.1f dBm", x.size(), x.rssi);
-              homeassistant::event::fire("radio_frequency_received", {
-                {"entity_id", "radio_frequency.quinetic_rf_receiver"},
-                {"frequency", 433320000},
-                {"payload", x.to_hex()},
-                {"rssi", x.rssi}
-              });
+          // Re-align the 1-bit right-shifted stream after sync1=0x10, sync0=0xD2, prefix 0x11 + MSB(1)
+          uint8_t p[10];
+          for (size_t k = 0; k < 10; k++) {
+            p[k] = static_cast<uint8_t>(((x[k + 1] & 0x7F) << 1) | ((x[k + 2] >> 7) & 0x01));
+          }
+
+          auto calc_crc = [&](size_t len) -> uint16_t {
+            uint16_t crc = 0x1D0F;
+            for (size_t i = 0; i < len; i++) {
+              crc ^= static_cast<uint16_t>(p[i]) << 8;
+              for (uint8_t b = 0; b < 8; b++) {
+                crc = (crc & 0x8000) ? ((crc << 1) ^ 0x1021) : (crc << 1);
+              }
+            }
+            return crc;
+          };
+
+          auto decode_button = [](uint8_t action_byte) -> int {
+            if (action_byte == 0x02 || action_byte == 0x12 || action_byte == 0x20) return 2;
+            if (action_byte == 0x03 || action_byte == 0x13 || action_byte == 0x30) return 3;
+            if (action_byte == 0x08 || action_byte == 0x14 || action_byte == 0x40) return 4;
+            return 1;
+          };
+
+          uint32_t now = esphome::millis();
+          char buf[255];
+
+          auto enqueue_packet = [&](const char *msg) {
+            auto &q = id(rx_queue);
+            if (q.empty() && (now - id(last_pub_time)) >= 150) {
+              id(last_pub_time) = now;
+              id(quinetic_last_packet).publish_state(msg);
+              return;
+            }
+            if (q.size() >= 32) {
+              ESP_LOGW("quinetic", "RX publish queue full (32), dropping oldest packet");
+              q.erase(q.begin());
+            }
+            q.emplace_back(msg);
+          };
+
+          // 1. 10-byte bidirectional relay/dimmer/gateway packet:
+          //    [ID:4] [CMD:1] [CH:1] [SUB:1] [VAL:1] [CRC16:2]
+          {
+            uint16_t rx_crc = (static_cast<uint16_t>(p[8]) << 8) | p[9];
+            if (calc_crc(8) == rx_crc) {
+              char raw_hex[21];
+              snprintf(raw_hex, sizeof(raw_hex),
+                       "%02X%02X%02X%02X%02X%02X%02X%02X%02X%02X",
+                       p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8], p[9]);
+              uint8_t cmd = p[4];
+              uint8_t ch = p[5];
+              uint8_t sub = p[6];
+              uint8_t val = p[7];
+
+              if (cmd == 0x0D && ch == 0x00 && sub == 0x55 && val == 0xAA) {
+                ESP_LOGD("quinetic", "Gateway poll request: %s (rssi=%.1f lqi=%u)",
+                         raw_hex, rssi, static_cast<unsigned>(lqi));
+                return;
+              }
+
+              if (id(last_rx_raw) == raw_hex && (now - id(last_rx_time)) < 250) {
+                return;
+              }
+              id(last_rx_raw) = raw_hex;
+              id(last_rx_time) = now;
+
+              uint32_t seq = ++id(rx_seq);
+              if (cmd == 0x0B || cmd == 0x0C || cmd == 0x0D || cmd == 0xA5) {
+                bool is_dimmer = (sub == 0x08) || (val > 1 && val <= 100);
+                bool state_on = (val > 0);
+                int pct = is_dimmer ? (state_on ? std::min(100, static_cast<int>(val)) : 0)
+                                    : (state_on ? 100 : 0);
+                int bri = state_on ? ((pct * 255 + 50) / 100) : 0;
+                const char *ptype = is_dimmer ? "dimmer_state"
+                                  : (cmd == 0xA5 ? "external_event"
+                                  : (cmd == 0x0D ? "poll_reply" : "relay_state"));
+                if (is_dimmer) {
+                  snprintf(
+                    buf, sizeof(buf),
+                    "{\"seq\":%lu,\"id\":\"%02X%02X%02X%02X\",\"type\":\"%s\",\"action\":\"toggle\",\"button\":%u,\"cmd\":\"%02X\",\"sub\":\"%02X\",\"state\":%s,\"brightness\":%d,\"brightness_pct\":%d,\"raw\":\"%s\",\"rssi\":%.1f,\"lqi\":%u}",
+                    static_cast<unsigned long>(seq),
+                    p[0], p[1], p[2], p[3],
+                    ptype, static_cast<unsigned>(ch), cmd, sub,
+                    state_on ? "true" : "false", bri, pct, raw_hex,
+                    rssi, static_cast<unsigned>(lqi)
+                  );
+                } else {
+                  snprintf(
+                    buf, sizeof(buf),
+                    "{\"seq\":%lu,\"id\":\"%02X%02X%02X%02X\",\"type\":\"%s\",\"action\":\"toggle\",\"button\":%u,\"cmd\":\"%02X\",\"sub\":\"%02X\",\"state\":%s,\"raw\":\"%s\",\"rssi\":%.1f,\"lqi\":%u}",
+                    static_cast<unsigned long>(seq),
+                    p[0], p[1], p[2], p[3],
+                    ptype, static_cast<unsigned>(ch), cmd, sub,
+                    state_on ? "true" : "false", raw_hex,
+                    rssi, static_cast<unsigned>(lqi)
+                  );
+                }
+              } else {
+                snprintf(
+                  buf, sizeof(buf),
+                  "{\"seq\":%lu,\"id\":\"%02X%02X%02X%02X\",\"type\":\"unknown_10b\",\"action\":\"raw\",\"button\":%u,\"cmd\":\"%02X\",\"sub\":\"%02X\",\"code\":\"%02X\",\"raw\":\"%s\",\"rssi\":%.1f,\"lqi\":%u}",
+                  static_cast<unsigned long>(seq),
+                  p[0], p[1], p[2], p[3],
+                  static_cast<unsigned>(ch), cmd, sub, val, raw_hex,
+                  rssi, static_cast<unsigned>(lqi)
+                );
+              }
+              ESP_LOGI("quinetic", "Decoded 10B packet: %s", buf);
+              enqueue_packet(buf);
+              return;
+            }
+          }
+
+          // 2. 8-byte relay/dimmer packet: [ID:2] [CMD:1] [CH:1] [SUB:1] [VAL:1] [CRC16:2]
+          if (p[2] == 0x0B || p[2] == 0x0C || p[2] == 0x0D || p[2] == 0xA5) {
+            uint16_t rx_crc = (static_cast<uint16_t>(p[6]) << 8) | p[7];
+            if (calc_crc(6) == rx_crc) {
+              char raw_hex[17];
+              snprintf(raw_hex, sizeof(raw_hex),
+                       "%02X%02X%02X%02X%02X%02X%02X%02X",
+                       p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7]);
+              uint8_t cmd = p[2];
+              uint8_t ch = p[3];
+              uint8_t sub = p[4];
+              uint8_t val = p[5];
+
+              if (cmd == 0x0D && ch == 0x00 && sub == 0x55 && val == 0xAA) {
+                ESP_LOGD("quinetic", "Gateway poll request (8B): %s (rssi=%.1f lqi=%u)",
+                         raw_hex, rssi, static_cast<unsigned>(lqi));
+                return;
+              }
+
+              if (id(last_rx_raw) == raw_hex && (now - id(last_rx_time)) < 250) {
+                return;
+              }
+              id(last_rx_raw) = raw_hex;
+              id(last_rx_time) = now;
+
+              uint32_t seq = ++id(rx_seq);
+              bool is_dimmer = (sub == 0x08) || (val > 1 && val <= 100);
+              bool state_on = (val > 0);
+              int pct = is_dimmer ? (state_on ? std::min(100, static_cast<int>(val)) : 0)
+                                  : (state_on ? 100 : 0);
+              int bri = state_on ? ((pct * 255 + 50) / 100) : 0;
+              const char *ptype = is_dimmer ? "dimmer_state"
+                                : (cmd == 0xA5 ? "external_event"
+                                : (cmd == 0x0D ? "poll_reply" : "relay_state"));
+              if (is_dimmer) {
+                snprintf(
+                  buf, sizeof(buf),
+                  "{\"seq\":%lu,\"id\":\"%02X%02X\",\"type\":\"%s\",\"action\":\"toggle\",\"button\":%u,\"cmd\":\"%02X\",\"sub\":\"%02X\",\"state\":%s,\"brightness\":%d,\"brightness_pct\":%d,\"raw\":\"%s\",\"rssi\":%.1f,\"lqi\":%u}",
+                  static_cast<unsigned long>(seq),
+                  p[0], p[1],
+                  ptype, static_cast<unsigned>(ch), cmd, sub,
+                  state_on ? "true" : "false", bri, pct, raw_hex,
+                  rssi, static_cast<unsigned>(lqi)
+                );
+              } else {
+                snprintf(
+                  buf, sizeof(buf),
+                  "{\"seq\":%lu,\"id\":\"%02X%02X\",\"type\":\"%s\",\"action\":\"toggle\",\"button\":%u,\"cmd\":\"%02X\",\"sub\":\"%02X\",\"state\":%s,\"raw\":\"%s\",\"rssi\":%.1f,\"lqi\":%u}",
+                  static_cast<unsigned long>(seq),
+                  p[0], p[1],
+                  ptype, static_cast<unsigned>(ch), cmd, sub,
+                  state_on ? "true" : "false", raw_hex,
+                  rssi, static_cast<unsigned>(lqi)
+                );
+              }
+              ESP_LOGI("quinetic", "Decoded 8B packet: %s", buf);
+              enqueue_packet(buf);
+              return;
+            }
+          }
+
+          // 3. 7-byte kinetic switch packet (4-byte ID): [ID:4] [ACTION:1] [CRC16:2]
+          {
+            uint16_t rx_crc = (static_cast<uint16_t>(p[5]) << 8) | p[6];
+            if (calc_crc(5) == rx_crc) {
+              char raw_hex[15];
+              snprintf(raw_hex, sizeof(raw_hex), "%02X%02X%02X%02X%02X%02X%02X",
+                       p[0], p[1], p[2], p[3], p[4], p[5], p[6]);
+              if (id(last_rx_raw) == raw_hex && (now - id(last_rx_time)) < 250) {
+                return;
+              }
+              id(last_rx_raw) = raw_hex;
+              id(last_rx_time) = now;
+
+              uint8_t action_byte = p[4];
+              bool is_release = (action_byte == 0xC0 || action_byte == 0x00);
+              int button = decode_button(action_byte);
+              uint32_t seq = ++id(rx_seq);
+              snprintf(
+                buf, sizeof(buf),
+                "{\"seq\":%lu,\"id\":\"%02X%02X%02X%02X\",\"type\":\"switch\",\"action\":\"%s\",\"button\":%d,\"code\":\"%02X\",\"raw\":\"%s\",\"rssi\":%.1f,\"lqi\":%u}",
+                static_cast<unsigned long>(seq),
+                p[0], p[1], p[2], p[3],
+                is_release ? "release" : "press",
+                button, action_byte, raw_hex, rssi, static_cast<unsigned>(lqi)
+              );
+              ESP_LOGI("quinetic", "Decoded 7B switch packet: %s", buf);
+              enqueue_packet(buf);
+              return;
+            }
+          }
+
+          // 4. 5-byte kinetic switch packet (2-byte ID): [ID:2] [ACTION:1] [CRC16:2]
+          {
+            uint16_t rx_crc = (static_cast<uint16_t>(p[3]) << 8) | p[4];
+            if (calc_crc(3) == rx_crc) {
+              char raw_hex[11];
+              snprintf(raw_hex, sizeof(raw_hex), "%02X%02X%02X%02X%02X",
+                       p[0], p[1], p[2], p[3], p[4]);
+              if (id(last_rx_raw) == raw_hex && (now - id(last_rx_time)) < 250) {
+                return;
+              }
+              id(last_rx_raw) = raw_hex;
+              id(last_rx_time) = now;
+
+              uint8_t action_byte = p[2];
+              bool is_release = (action_byte == 0xC0 || action_byte == 0x00);
+              int button = decode_button(action_byte);
+              uint32_t seq = ++id(rx_seq);
+              snprintf(
+                buf, sizeof(buf),
+                "{\"seq\":%lu,\"id\":\"%02X%02X\",\"type\":\"switch\",\"action\":\"%s\",\"button\":%d,\"code\":\"%02X\",\"raw\":\"%s\",\"rssi\":%.1f,\"lqi\":%u}",
+                static_cast<unsigned long>(seq),
+                p[0], p[1],
+                is_release ? "release" : "press",
+                button, action_byte, raw_hex, rssi, static_cast<unsigned>(lqi)
+              );
+              ESP_LOGI("quinetic", "Decoded packet: %s", buf);
+              enqueue_packet(buf);
+              return;
+            }
+          }
+
+          // 5. Fallback debug log for unmatched frames
+          ESP_LOGD(
+            "quinetic",
+            "Unmatched 10B frame: %02X%02X%02X%02X%02X%02X%02X%02X%02X%02X (rssi=%.1f lqi=%u)",
+            p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8], p[9],
+            rssi, static_cast<unsigned>(lqi)
+          );
+
+script:
+  - id: tx_quinetic_switch
+    mode: restart
+    parameters:
+      switch_id: string
+      action: int
+      repeats: int
+    then:
+      - if:
+          condition:
+            lambda: |-
+              std::string hex;
+              for (size_t i = 0; i < switch_id.size(); i++) {
+                char c = switch_id[i];
+                if (c == ':' || c == '-' || c == ' ') continue;
+                if (c == '0' && i + 1 < switch_id.size() && (switch_id[i + 1] == 'x' || switch_id[i + 1] == 'X') && hex.empty()) {
+                  i++;
+                  continue;
+                }
+                if (!isxdigit(static_cast<unsigned char>(c))) return false;
+                hex.push_back(c);
+              }
+              return (!hex.empty() && hex.size() <= 4) || hex.size() == 8;
+          then:
+            - lambda: |-
+                ESP_LOGI("quinetic", "Transmitting switch %s action=0x%02X repeats=%d",
+                         switch_id.c_str(), action & 0xFF, std::max(1, std::min(10, repeats)));
+            - repeat:
+                count: !lambda "return std::max(1, std::min(10, repeats));"
+                then:
+                  - cc1101.send_packet:
+                      id: cc1101_rf
+                      data: !lambda |-
+                        std::string hex;
+                        for (size_t i = 0; i < switch_id.size(); i++) {
+                          char c = switch_id[i];
+                          if (c == ':' || c == '-' || c == ' ') continue;
+                          if (c == '0' && i + 1 < switch_id.size() && (switch_id[i + 1] == 'x' || switch_id[i + 1] == 'X') && hex.empty()) {
+                            i++;
+                            continue;
+                          }
+                          hex.push_back(c);
+                        }
+                        std::vector<uint8_t> bytes;
+                        if (hex.size() == 8) {
+                          for (size_t i = 0; i < 8; i += 2) {
+                            bytes.push_back(static_cast<uint8_t>(strtoul(hex.substr(i, 2).c_str(), nullptr, 16)));
+                          }
+                        } else {
+                          uint16_t sid = static_cast<uint16_t>(strtoul(hex.c_str(), nullptr, 16));
+                          bytes.push_back(static_cast<uint8_t>((sid >> 8) & 0xFF));
+                          bytes.push_back(static_cast<uint8_t>(sid & 0xFF));
+                        }
+                        bytes.push_back(static_cast<uint8_t>(action & 0xFF));
+                        uint16_t crc = 0x1D0F;
+                        for (size_t i = 0; i < bytes.size(); i++) {
+                          crc ^= static_cast<uint16_t>(bytes[i]) << 8;
+                          for (uint8_t b = 0; b < 8; b++) {
+                            crc = (crc & 0x8000) ? ((crc << 1) ^ 0x1021) : (crc << 1);
+                          }
+                        }
+                        bytes.push_back(static_cast<uint8_t>(crc >> 8));
+                        bytes.push_back(static_cast<uint8_t>(crc & 0xFF));
+                        while (bytes.size() < 10) {
+                          bytes.push_back(0x00);
+                        }
+                        std::vector<uint8_t> wire(12, 0x00);
+                        wire[0] = 0x11;
+                        wire[1] = static_cast<uint8_t>(0x80 | (bytes[0] >> 1));
+                        for (size_t k = 1; k < 10; k++) {
+                          wire[k + 1] = static_cast<uint8_t>(((bytes[k - 1] & 0x01) << 7) | (bytes[k] >> 1));
+                        }
+                        wire[11] = static_cast<uint8_t>((bytes[9] & 0x01) << 7);
+                        return wire;
+                  - delay: 15ms
+          else:
+            - lambda: |-
+                ESP_LOGW("quinetic", "Invalid switch_id for send_switch: '%s'", switch_id.c_str());
+
+  - id: tx_quinetic_packet
+    mode: restart
+    parameters:
+      payload: string
+      repeats: int
+    then:
+      - if:
+          condition:
+            lambda: |-
+              std::string hex;
+              for (size_t i = 0; i < payload.size(); i++) {
+                char c = payload[i];
+                if (c == ':' || c == '-' || c == ' ') continue;
+                if (c == '0' && i + 1 < payload.size() && (payload[i + 1] == 'x' || payload[i + 1] == 'X') && hex.empty()) {
+                  i++;
+                  continue;
+                }
+                if (!isxdigit(static_cast<unsigned char>(c))) return false;
+                hex.push_back(c);
+              }
+              if (hex.size() % 2 != 0) return false;
+              std::vector<uint8_t> bytes;
+              for (size_t i = 0; i < hex.size(); i += 2) {
+                bytes.push_back(static_cast<uint8_t>(strtoul(hex.substr(i, 2).c_str(), nullptr, 16)));
+              }
+              if (bytes.size() >= 3 && bytes[0] == 0x21 && bytes[1] == 0xA4 && bytes[2] == 0x23) {
+                bytes.erase(bytes.begin(), bytes.begin() + 3);
+              } else if (bytes.size() >= 2 && bytes[0] == 0xA4 && bytes[1] == 0x23) {
+                bytes.erase(bytes.begin(), bytes.begin() + 2);
+              }
+              return bytes.size() == 3 || bytes.size() == 5 || bytes.size() == 6 || bytes.size() == 7 || bytes.size() == 8 || bytes.size() == 10;
+          then:
+            - lambda: |-
+                ESP_LOGI("quinetic", "Transmitting raw packet '%s' repeats=%d",
+                         payload.c_str(), std::max(1, std::min(10, repeats)));
+            - repeat:
+                count: !lambda "return std::max(1, std::min(10, repeats));"
+                then:
+                  - cc1101.send_packet:
+                      id: cc1101_rf
+                      data: !lambda |-
+                        std::string hex;
+                        for (size_t i = 0; i < payload.size(); i++) {
+                          char c = payload[i];
+                          if (c == ':' || c == '-' || c == ' ') continue;
+                          if (c == '0' && i + 1 < payload.size() && (payload[i + 1] == 'x' || payload[i + 1] == 'X') && hex.empty()) {
+                            i++;
+                            continue;
+                          }
+                          hex.push_back(c);
+                        }
+                        std::vector<uint8_t> bytes;
+                        for (size_t i = 0; i < hex.size(); i += 2) {
+                          bytes.push_back(static_cast<uint8_t>(strtoul(hex.substr(i, 2).c_str(), nullptr, 16)));
+                        }
+                        if (bytes.size() >= 3 && bytes[0] == 0x21 && bytes[1] == 0xA4 && bytes[2] == 0x23) {
+                          bytes.erase(bytes.begin(), bytes.begin() + 3);
+                        } else if (bytes.size() >= 2 && bytes[0] == 0xA4 && bytes[1] == 0x23) {
+                          bytes.erase(bytes.begin(), bytes.begin() + 2);
+                        }
+                        auto append_crc = [&](std::vector<uint8_t> &v) {
+                          uint16_t crc = 0x1D0F;
+                          for (size_t i = 0; i < v.size(); i++) {
+                            crc ^= static_cast<uint16_t>(v[i]) << 8;
+                            for (uint8_t b = 0; b < 8; b++) {
+                              crc = (crc & 0x8000) ? ((crc << 1) ^ 0x1021) : (crc << 1);
+                            }
+                          }
+                          v.push_back(static_cast<uint8_t>(crc >> 8));
+                          v.push_back(static_cast<uint8_t>(crc & 0xFF));
+                        };
+                        if (bytes.size() == 3 || bytes.size() == 6) {
+                          append_crc(bytes);
+                        } else if (bytes.size() == 8) {
+                          bool has_8b_crc = false;
+                          if (bytes[2] == 0x0B || bytes[2] == 0x0C || bytes[2] == 0x0D || bytes[2] == 0xA5) {
+                            uint16_t crc = 0x1D0F;
+                            for (size_t i = 0; i < 6; i++) {
+                              crc ^= static_cast<uint16_t>(bytes[i]) << 8;
+                              for (uint8_t b = 0; b < 8; b++) {
+                                crc = (crc & 0x8000) ? ((crc << 1) ^ 0x1021) : (crc << 1);
+                              }
+                            }
+                            has_8b_crc = (crc == ((static_cast<uint16_t>(bytes[6]) << 8) | bytes[7]));
+                          }
+                          if (!has_8b_crc) {
+                            append_crc(bytes);
+                          }
+                        }
+                        while (bytes.size() < 10) {
+                          bytes.push_back(0x00);
+                        }
+                        std::vector<uint8_t> wire(12, 0x00);
+                        wire[0] = 0x11;
+                        wire[1] = static_cast<uint8_t>(0x80 | (bytes[0] >> 1));
+                        for (size_t k = 1; k < 10; k++) {
+                          wire[k + 1] = static_cast<uint8_t>(((bytes[k - 1] & 0x01) << 7) | (bytes[k] >> 1));
+                        }
+                        wire[11] = static_cast<uint8_t>((bytes[9] & 0x01) << 7);
+                        return wire;
+                  - delay: 15ms
+          else:
+            - lambda: |-
+                ESP_LOGW("quinetic", "Invalid payload for send_packet (expected 3, 5, 6, 7, 8, or 10 bytes after sync): '%s'", payload.c_str());
+
+# Drain buffered packets at >=150ms spacing so HA records every frame in a burst
+interval:
+  - interval: 150ms
+    then:
+      - lambda: |-
+          auto &q = id(rx_queue);
+          if (q.empty()) {
+            return;
+          }
+          uint32_t now = esphome::millis();
+          if ((now - id(last_pub_time)) < 150) {
+            return;
+          }
+          std::string msg = std::move(q.front());
+          q.erase(q.begin());
+          id(last_pub_time) = now;
+          id(quinetic_last_packet).publish_state(msg);
+
+# Decoded packet stream consumed by the Home Assistant Quinetic integration
+text_sensor:
+  - platform: template
+    id: quinetic_last_packet
+    name: "Quinetic Last Packet"
+    icon: "mdi:radio-tower"
+    update_interval: never
 
 # Diagnostic sensors
 sensor:
@@ -109,4 +595,3 @@ sensor:
 binary_sensor:
   - platform: status
     name: "Proxy Status"
-
